@@ -234,3 +234,14 @@ def test_common_mode_recovers_the_shared_signal():
     r = np.corrcoef(out.common_mode.isel(component=0), common)[0, 1]
     assert abs(r) > 0.98
     assert float(np.abs(out.cleaned).max()) < 0.006
+
+
+def test_common_mode_leaves_out_sparse_stations():
+    from disp_xr.residuals import common_mode
+
+    resid, _ = _residuals(n_station=6)
+    resid[5, 20:] = np.nan  # S5 observed in 20 of 90 epochs: below min_coverage
+    out = common_mode(resid, min_coverage=0.5)
+    assert list(out.station.values) == ["S0", "S1", "S2", "S3", "S4"]
+    assert out.cleaned.sizes == {"station": 5, "time": 90}
+    assert out.spatial_response.sizes == {"station": 5, "component": 1}

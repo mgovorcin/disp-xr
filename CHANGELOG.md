@@ -6,6 +6,12 @@ All notable changes to disp-xr. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `residuals.common_mode` no longer fails when a station is below `min_coverage`: geepers
+  returned `cleaned` for every station but the common mode for the covered ones only; all
+  outputs now hold the covered stations.
+
 ## [0.7.0] - 2026-11-03
 
 Per-series models and rate changes. `fit_series` runs geepers' smooth trend and

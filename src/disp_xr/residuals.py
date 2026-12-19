@@ -978,7 +978,8 @@ def common_mode(
     xr.Dataset
         ``common_mode`` ``(time, component)``, ``spatial_response``
         ``(station, component)``, ``cleaned`` ``(station, time)`` (residual
-        minus the common mode) and ``explained_variance`` ``(component)``.
+        minus the common mode) and ``explained_variance`` ``(component)``,
+        for the stations at or above ``min_coverage`` only.
 
     Examples
     --------
@@ -990,6 +991,9 @@ def common_mode(
     resid = _residual_array(source)
     table = resid.transpose("time", "station").to_pandas()
     result = estimate_cme(table, n_components=n_components, min_coverage=min_coverage)
+    # geepers returns ``cleaned`` for every station but fits only those above
+    # ``min_coverage``; keep the fitted ones so all variables share one axis.
+    used = result.spatial_response.index
     comp = np.arange(n_components)
     return (
         xr.Dataset(
@@ -1001,7 +1005,7 @@ def common_mode(
                 ),
                 "cleaned": (
                     ("time", "used_station"),
-                    result.cleaned.to_numpy(),
+                    result.cleaned[used].to_numpy(),
                 ),
                 "explained_variance": (
                     "component",
@@ -1011,7 +1015,7 @@ def common_mode(
             coords={
                 "time": resid["time"].values,
                 "component": comp,
-                "used_station": result.spatial_response.index.to_numpy(),
+                "used_station": used.to_numpy(),
             },
         )
         .rename({"used_station": "station"})
