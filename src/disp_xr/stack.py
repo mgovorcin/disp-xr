@@ -232,7 +232,12 @@ def _one_time_chunk(var: xr.DataArray) -> bool:
     return var.chunks is not None and len(var.chunks[var.dims.index("time")]) == 1
 
 
-def _prepend_zero_epoch(ds: xr.Dataset, first: np.datetime64) -> xr.Dataset:
+def _prepend_zero_epoch(
+    ds: xr.Dataset,
+    first: np.datetime64,
+    zero: tuple[str, ...] = DISPLACEMENT_LAYERS,
+) -> xr.Dataset:
+    """Prepend ``first`` as an epoch: zero in the ``zero`` layers, no data elsewhere."""
     fill = {}
     for name, var in ds.data_vars.items():
         if np.issubdtype(var.dtype, np.integer):
@@ -248,11 +253,11 @@ def _prepend_zero_epoch(ds: xr.Dataset, first: np.datetime64) -> xr.Dataset:
     refs = out["reference_time"].values.copy()
     refs[0] = first
     out = out.assign_coords(reference_time=("time", refs))
-    for name in DISPLACEMENT_LAYERS:
+    for name in zero:
         if name in out:
-            zero = xr.zeros_like(out[name].isel(time=0))
+            zeros = xr.zeros_like(out[name].isel(time=0))
             out[name] = xr.concat(
-                [zero.expand_dims(time=[first]), out[name].isel(time=slice(1, None))],
+                [zeros.expand_dims(time=[first]), out[name].isel(time=slice(1, None))],
                 dim="time",
             )
             if _one_time_chunk(ds[name]):

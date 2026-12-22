@@ -20,10 +20,18 @@ plain xarray users rebase without disp-xr::
 Offsets are computed from the unmasked granules, so masks still apply after
 opening, and ``nan_policy`` (``chain``'s) is fixed per repository and
 recorded in the group's attributes.
+
+Correction layers (``open_frame(..., corrections=True)``, when the frame
+references them) are relative to each ministack's reference date like
+displacement. They are chained when read, with the same arithmetic as
+:func:`disp_xr.chain`, rather than stored: chaining is linear, so
+``chained displacement - chained correction`` equals chaining the corrected
+granules, and :func:`disp_xr.correct` accepts the result.
 """
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
@@ -31,7 +39,7 @@ import pandas as pd
 import xarray as xr
 
 from ._history import record
-from .stack import DISPLACEMENT_LAYERS, NaNPolicy, _prepend_zero_epoch
+from .stack import DISPLACEMENT_LAYERS, NaNPolicy, _chain_lazy, _prepend_zero_epoch
 
 if TYPE_CHECKING:
     from .virtual import AWSCredentials, RepoLike
@@ -66,6 +74,7 @@ def _open_raw(
     snapshot_id: Optional[str],
     credentials: Optional[AWSCredentials],
     chunks: Any,
+    corrections: bool = False,
 ) -> xr.Dataset:
     """Every production in time order, mixed float layers cast to float32."""
     from .virtual import _open_repository, open_virtual
@@ -78,7 +87,14 @@ def _open_raw(
     )
     version = {"snapshot_id": session.snapshot_id}
     parts = [
-        open_virtual(repo, chunks=chunks, credentials=credentials, group=g, **version)
+        open_virtual(
+            repo,
+            chunks=chunks,
+            credentials=credentials,
+            group=g,
+            corrections=corrections,
+            **version,
+        )
         for g in _frame_groups(session)
     ]
     parts.sort(key=lambda ds: ds["time"].values[0])
@@ -289,6 +305,7 @@ def open_frame(
     zero_epoch: bool = True,
     chunks: Any = "native",
     credentials: Optional[AWSCredentials] = None,
+    corrections: bool = False,
 ) -> xr.Dataset:
     """Open a frame repository as one continuous, chained series.
 
@@ -311,17 +328,27 @@ def open_frame(
         As in :func:`disp_xr.open_virtual`.
     credentials : AWSCredentials, optional
         For granules on S3.
+    corrections : bool
+        Add the correction layers (``ionospheric_delay``, ``solid_earth_tide``,
+        ``perpendicular_baseline``), chained like displacement as they are
+        read: relative to the start date, zero there. Each epoch then also
+        reads one crossover map per earlier ministack of each layer.
+        ``disp_xr.correct(frame)`` subtracts them. Every production group
+        must reference them (:func:`disp_xr.add_virtual_corrections`).
 
     Returns
     -------
     xr.Dataset
         Chained displacement layers and the quality layers; ``attrs``
-        ``reference_date``, ``nan_policy`` and ``source_snapshot_id``.
+        ``reference_date``, ``nan_policy`` and ``source_snapshot_id``, and
+        with ``corrections`` the chained correction layers listed (JSON) in
+        ``attrs["corrections_chained"]``.
 
     Raises
     ------
     ValueError
-        If the repository has no chain offsets, or not for every ministack.
+        If the repository has no chain offsets, or not for every ministack,
+        or ``corrections`` and a production group has none.
 
     Examples
     --------
@@ -336,7 +363,7 @@ def open_frame(
 
     raw = _open_raw(
         repo, branch=branch, tag=tag, snapshot_id=snapshot_id,
-        credentials=credentials, chunks=chunks,
+        credentials=credentials, chunks=chunks, corrections=corrections,
     )  # fmt: skip
     repository = _open_repository(repo, credentials=credentials)
     session = repository.readonly_session(snapshot_id=raw.attrs["source_snapshot_id"])
@@ -369,15 +396,30 @@ def open_frame(
             .astype(raw[name].dtype, copy=False)
         )
         out[name].attrs = raw[name].attrs
+    chained = []
+    if corrections:
+        from .product import PRODUCTS
+
+        times, refs = raw["time"].values, raw["reference_time"].values
+        spec = PRODUCTS[raw.attrs.get("product", "DISP-S1")]
+        for name in spec.correction_layers:
+            if name not in raw:
+                continue
+            out[name] = _chain_lazy(raw[name], times, refs, chain.attrs["nan_policy"])
+            out[name].attrs = raw[name].attrs
+            chained.append(name)
     first = np.datetime64(pd.Timestamp(chain.attrs["chain_reference_date"]), "ns")
     if zero_epoch:
-        out = _prepend_zero_epoch(out, first)
+        out = _prepend_zero_epoch(out, first, zero=(*DISPLACEMENT_LAYERS, *chained))
     out.attrs["reference_date"] = str(pd.Timestamp(first))
     out.attrs["nan_policy"] = chain.attrs["nan_policy"]
+    if chained:
+        out.attrs["corrections_chained"] = json.dumps(chained)
     return record(
         out,
         "open_frame",
         source_snapshot_id=raw.attrs["source_snapshot_id"],
         tag=tag,
         zero_epoch=zero_epoch,
+        corrections=corrections,
     )
