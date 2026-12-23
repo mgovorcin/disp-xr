@@ -2,9 +2,11 @@
 
 DISP correction layers (``/corrections``) are relative to each granule's
 reference date, like ``displacement``, and the product says to subtract them.
-They are therefore applied before :func:`disp_xr.chain` (the PRD
-processing order). Plate motion depends only on time differences, so it can be
-removed before or after chaining.
+They are therefore applied before :func:`disp_xr.chain` (the PRD processing
+order), or after it only to layers chained the same way
+(:func:`disp_xr.open_frame` with ``corrections=True``): chaining is linear,
+so both orders give the same series. Plate motion depends only on time
+differences, so it can be removed before or after chaining.
 
 The plate model is ITRF2014-PMM: Altamimi, Z., Métivier, L., Rebischung, P.,
 Rouby, H., & Collilieux, X. (2017). ITRF2014 plate motion model. Geophysical
@@ -116,7 +118,10 @@ def correct(
     Parameters
     ----------
     ds : xr.Dataset
-        Unchained DISP data opened with ``open_disp(..., corrections=True)``.
+        Unchained DISP data opened with ``open_disp(..., corrections=True)``,
+        or a frame opened with ``open_frame(..., corrections=True)``, whose
+        correction layers are chained with the displacement
+        (``attrs["corrections_chained"]``).
     which : "product", str or sequence of str, optional
         Product layers to subtract: ``"ionospheric_delay"`` (alias
         ``"ionosphere"``) and ``"solid_earth_tide"`` (alias ``"set"``).
@@ -145,8 +150,9 @@ def correct(
     Raises
     ------
     CorrectionError
-        If ``ds`` is chained, a layer is missing or unknown, a correction is
-        already applied, or the processor already applied it (DISP-NISAR
+        If ``ds`` is chained and the layer is not chained with it (or the
+        correction is external), a layer is missing or unknown, a correction
+        is already applied, or the processor already applied it (DISP-NISAR
         ionosphere).
 
     Examples
@@ -155,12 +161,16 @@ def correct(
     >>> ds = dxr.correct(raw)  # doctest: +SKIP
     >>> ds = dxr.correct(raw, ["solid_earth_tide"])  # doctest: +SKIP
     >>> ds = dxr.correct(raw, None, external={"troposphere": tropo})  # doctest: +SKIP
+    >>> frame = dxr.correct(dxr.open_frame(repo, corrections=True))  # doctest: +SKIP
 
     """
-    if "reference_date" in ds.attrs:
+    chained = "reference_date" in ds.attrs
+    chained_layers = set(json.loads(ds.attrs.get("corrections_chained", "[]")))
+    if chained and (external or not chained_layers):
         raise CorrectionError(
             "Correction layers are relative to each granule's reference date; "
-            "apply them before chaining (disp_xr.chain)"
+            "apply them before chaining (disp_xr.chain), or open the frame with "
+            "open_frame(..., corrections=True)"
         )
     applied = _applied(ds)
     out = ds.copy()
@@ -185,6 +195,8 @@ def correct(
                 f"Layer {name!r} is not loaded; open with "
                 "open_disp(..., corrections=True)"
             )
+        if chained and name not in chained_layers:
+            raise CorrectionError(f"{name!r} is not chained with the displacement")
         disp = disp - ds[name]
         applied.append(name)
 

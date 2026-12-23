@@ -6,6 +6,29 @@ All notable changes to disp-xr. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Correction layers in virtual frames. `build_virtual_frame(..., corrections=True)`
+  also references each granule's `/corrections` layers (`ionospheric_delay`,
+  `solid_earth_tide`, `perpendicular_baseline`) in a `corrections` group under the
+  frame's group, on the same `time` and `reference_time`; a group keeps them in
+  step as it is extended. `add_virtual_corrections` adds them to a group built
+  without them, in one commit, without touching its other layers.
+  `open_virtual(..., corrections=True)` returns them as in the granules (relative
+  to each ministack's reference, like `open_disp(..., corrections=True)`), and
+  `validate_virtual` checks them against `/corrections` when the group has them.
+- `open_frame(..., corrections=True)` chains the correction layers like
+  displacement as they are read (nothing more is stored), zero at the start date,
+  and lists them in `attrs["corrections_chained"]`. `correct` accepts such a frame:
+  chaining is linear, so subtracting chained corrections from the chained
+  displacement equals chaining the corrected granules (checked to 1e-6 m).
+
+### Changed
+
+- `correct` still refuses chained data whose correction layers were not chained
+  with it, and external corrections on chained data, with a message that points
+  at `open_frame(..., corrections=True)`.
+
 ## [0.7.0] - 2026-11-03
 
 Per-series models and rate changes. `fit_series` runs geepers' smooth trend and

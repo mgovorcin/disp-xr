@@ -239,6 +239,7 @@ Virtual stores (C3):
 - Granules are checked before they are combined: same variables, dtype, chunk shape and codecs. A frame that mixes production versions is refused; the caller selects one production.
 - `time` and `reference_time` are loaded, not virtual, because their units differ between granules in the 2025 production. The large string datasets in `/identification` and `/metadata` are dropped.
 - Displacement in a virtual store is still relative to each ministack reference. Chaining and re-referencing run lazily on top.
+- The `/corrections` group is an optional node beside each production group, at the same epochs. Its layers are differences between the reference and secondary dates like displacement, so a frame chains them with the same offsets before they are subtracted.
 
 Versioned stores (C2):
 

@@ -5,7 +5,9 @@ range in a granule, read through VirtualiZarr's HDF parser, so a whole frame
 opens as one Zarr dataset without copying data. ``time``, ``reference_time``,
 ``x``, ``y`` and ``spatial_ref`` are loaded into the store, because their
 encoding differs between granules; the ``/identification`` and ``/metadata``
-groups are not read.
+groups are not read. With ``corrections=True`` the ``/corrections`` layers are
+referenced too, in a ``corrections`` group under the frame's group (they share
+its ``time`` and ``reference_time``).
 
 Displacement stays relative to each ministack reference, as in the granules:
 chain and re-reference on top of :func:`open_virtual`. A virtual store is an
@@ -51,10 +53,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["build_virtual_frame", "open_virtual", "validate_virtual"]
+__all__ = [
+    "add_virtual_corrections",
+    "build_virtual_frame",
+    "open_virtual",
+    "validate_virtual",
+]
 
 # Loaded into the store: small, and their encoding differs between granules.
 LOADED = ("time", "reference_time", "x", "y", "spatial_ref")
+# Granule group of the correction layers, and the store group that mirrors it
+# under each frame group.
+CORRECTIONS_GROUP = "corrections"
 # Region of the ASF buckets that hold OPERA DISP granules.
 S3_REGION = "us-west-2"
 
@@ -194,10 +204,21 @@ def _check_container(repository: icechunk.Repository, prefix: str) -> None:
         )
 
 
+def _corrections_group(group: Optional[str]) -> str:
+    return f"{group}/{CORRECTIONS_GROUP}" if group else CORRECTIONS_GROUP
+
+
 def _open_granule(
-    url: str, drop: list[str], credentials: Optional[dict[str, Optional[str]]]
+    url: str,
+    drop: list[str],
+    credentials: Optional[dict[str, Optional[str]]],
+    h5_group: Optional[str] = None,
 ) -> xr.Dataset:
-    """Open one granule as a virtual dataset (runs in a worker process)."""
+    """Open one granule (or its ``h5_group``) as a virtual dataset.
+
+    Runs in a worker process. The ``/corrections`` group has no
+    ``reference_time``: the caller takes it from the granule's root.
+    """
     from obspec_utils.registry import ObjectStoreRegistry
     from virtualizarr import open_virtual_dataset
     from virtualizarr.parsers import HDFParser
@@ -212,14 +233,15 @@ def _open_granule(
         from obstore.store import LocalStore
 
         store, root = LocalStore(), "file://"
+    loaded = [v for v in LOADED if not (h5_group and v == "reference_time")]
     vds = open_virtual_dataset(
         url,
         registry=ObjectStoreRegistry({root: store}),
-        parser=HDFParser(),
+        parser=HDFParser(group=h5_group),
         drop_variables=drop,
-        loadable_variables=list(LOADED),
+        loadable_variables=loaded,
     )
-    vds = vds.set_coords(["reference_time", "spatial_ref"])
+    vds = vds.set_coords([v for v in ("reference_time", "spatial_ref") if v in vds])
     for var in vds.data_vars.values():
         var.attrs["grid_mapping"] = "spatial_ref"
     return vds
@@ -230,6 +252,7 @@ def _open_granules(
     drop: list[str],
     credentials: Optional[AWSCredentials],
     max_workers: Optional[int],
+    h5_group: Optional[str] = None,
 ) -> list[xr.Dataset]:
     creds = None
     if urls and urls[0].startswith("s3://"):
@@ -241,15 +264,94 @@ def _open_granules(
         }
     workers = max_workers or min(len(urls), os.cpu_count() or 1)
     if workers <= 1:
-        return [_open_granule(u, drop, creds) for u in urls]
+        return [_open_granule(u, drop, creds, h5_group) for u in urls]
     # The HDF parser holds the HDF5 lock, so threads would run one at a time.
     # "spawn" because forking a process that has h5py loaded is unsafe.
     with ProcessPoolExecutor(
         workers, mp_context=multiprocessing.get_context("spawn")
     ) as pool:
         return list(
-            pool.map(_open_granule, urls, [drop] * len(urls), [creds] * len(urls))
+            pool.map(
+                _open_granule,
+                urls,
+                [drop] * len(urls),
+                [creds] * len(urls),
+                [h5_group] * len(urls),
+            )
         )
+
+
+CORRECTIONS_DESCRIPTION = (
+    "DISP /corrections layers, relative to each epoch's reference_time like "
+    "displacement: subtract ionospheric_delay and solid_earth_tide from it"
+)
+
+
+def _concat_time(parts: list[xr.Dataset]) -> xr.Dataset:
+    return xr.concat(
+        parts,
+        dim="time",
+        data_vars="all",
+        coords="minimal",
+        compat="override",
+        join="exact",
+    )
+
+
+def _open_corrections(
+    urls: list[str],
+    targets: list[str],
+    like: list[xr.Dataset],
+    layers: Sequence[str],
+    credentials: Optional[AWSCredentials],
+    max_workers: Optional[int],
+) -> list[xr.Dataset]:
+    """Open each granule's correction layers on its root's time coordinates.
+
+    ``like`` holds, per granule, a dataset with the root's ``time`` and
+    ``reference_time``: the correction group stores ``time`` with its own
+    encoding and no ``reference_time``, and both must match the frame group
+    exactly for the layers to sit on the same epochs.
+    """
+    opened = _open_granules(
+        urls, ["reference_point"], credentials, max_workers, h5_group=CORRECTIONS_GROUP
+    )
+    out = []
+    for url, target, ds, root in zip(urls, targets, opened, like):
+        missing = [v for v in layers if v not in ds]
+        if missing:
+            raise ValueError(
+                f"{Path(urlparse(url).path).name} has no correction layers {missing}"
+            )
+        own = ds["time"].values.astype("datetime64[s]")
+        if not np.array_equal(own, root["time"].values.astype("datetime64[s]")):
+            raise ValueError(
+                f"{Path(urlparse(url).path).name}: /corrections time {own} differs "
+                "from the granule's"
+            )
+        ds = ds[list(layers)].assign_coords(
+            time=root["time"].values,
+            reference_time=("time", root["reference_time"].values),
+        )
+        out.append(ds if url == target else ds.vz.rename_paths(target))
+    return out
+
+
+def _targets(
+    df: pd.DataFrame, reference_urls: Optional[Mapping[str, str]]
+) -> tuple[list[str], list[str]]:
+    """Return the URLs to parse and the URLs the references store."""
+    urls = [_url(p) for p in df["path"]]
+    if reference_urls is None:
+        return urls, urls
+    names = [Path(str(p)).name for p in df["path"]]
+    missing = [n for n in names if n not in reference_urls]
+    if missing:
+        raise ValueError(
+            f"reference_urls has no URL for {len(missing)} granules, "
+            f"for example {missing[0]}"
+        )
+    return urls, [reference_urls[n] for n in names]
 
 
 @bounded_threads
@@ -263,6 +365,7 @@ def build_virtual_frame(
     max_workers: Optional[int] = None,
     credentials: Optional[AWSCredentials] = None,
     reference_urls: Optional[Mapping[str, str]] = None,
+    corrections: Optional[bool] = None,
 ) -> list[str]:
     """Write a frame of granules to an Icechunk repository as virtual references.
 
@@ -303,6 +406,14 @@ def build_virtual_frame(
         and checksums first (CMR lists an MD5 per granule). The virtual chunk
         container is registered for the URLs' location, and no credentials
         are needed to write.
+    corrections : bool, optional
+        Also reference the ``/corrections`` layers (ionospheric delay,
+        solid-earth tide, perpendicular baseline), in a ``corrections`` group
+        under ``group`` that shares its ``time`` and ``reference_time``.
+        Default: as the group already stored, else ``False``. A group keeps
+        its corrections in step: extending one that has them without them
+        (or the reverse) raises. Add them to an existing group with
+        :func:`add_virtual_corrections`.
 
     Returns
     -------
@@ -315,12 +426,12 @@ def build_virtual_frame(
         If the granules mix productions (dtype or encoding differ).
     ValueError
         If a ministack is on another grid or does not follow the branch's
-        last epoch.
+        last epoch, or ``corrections`` disagrees with the group.
 
     Examples
     --------
     >>> snapshots = dxr.build_virtual_frame(
-    ...     "F11116/", "F11116-virtual/"
+    ...     "F11116/", "F11116-virtual/", corrections=True
     ... )  # doctest: +SKIP
     >>> dxr.build_virtual_frame(new_granules, "F11116-virtual/")  # doctest: +SKIP
 
@@ -336,18 +447,7 @@ def build_virtual_frame(
         raise ValueError(f"Unknown {product} layers: {sorted(unknown)}")
     drop = [v for v in available if v not in keep]
 
-    urls = [_url(p) for p in df["path"]]
-    names = [Path(str(p)).name for p in df["path"]]
-    if reference_urls is None:
-        targets = urls
-    else:
-        missing = [n for n in names if n not in reference_urls]
-        if missing:
-            raise ValueError(
-                f"reference_urls has no URL for {len(missing)} granules, "
-                f"for example {missing[0]}"
-            )
-        targets = [reference_urls[n] for n in names]
+    urls, targets = _targets(df, reference_urls)
     prefix = _container_prefix(targets)
     repository = _open_repository(
         repo,
@@ -359,27 +459,47 @@ def build_virtual_frame(
     if branch not in repository.list_branches():
         repository.create_branch(branch, repository.lookup_branch("main"))
 
+    corr_group = _corrections_group(group)
+    session = repository.readonly_session(branch=branch)
+    existing = _read(session, group)
+    existing_corr = _read(session, corr_group)
+    if corrections is None:
+        corrections = existing_corr is not None
+    if existing is not None and corrections != (existing_corr is not None):
+        raise ValueError(
+            f"The group {'has' if existing_corr is not None else 'has no'} "
+            f"correction layers; extend it with corrections={not corrections}"
+            + (
+                ""
+                if existing_corr is not None
+                else ", or add_virtual_corrections first"
+            )
+        )
+
     opened = _open_granules(urls, drop, credentials, max_workers)
     # Each granule is one file: every reference of it points at its target.
     by_url = {
         url: ds if url == target else ds.vz.rename_paths(target)
         for url, target, ds in zip(urls, targets, opened)
     }
-    existing = _read(repository.readonly_session(branch=branch), group)
+    corr_by_url = {}
+    if corrections:
+        corr_by_url = dict(
+            zip(
+                urls,
+                _open_corrections(
+                    urls, targets, opened, spec.correction_layers, credentials,
+                    max_workers,
+                ),
+            )
+        )  # fmt: skip
     granted = (
         json.loads(existing.attrs["input_granules"]) if existing is not None else []
     )
     snapshots = []
     for ref, members in group_ministacks(df).items():
         names = [Path(str(p)).name for p in members["path"]]
-        ds = xr.concat(
-            [by_url[_url(p)] for p in members["path"]],
-            dim="time",
-            data_vars="all",
-            coords="minimal",
-            compat="override",
-            join="exact",
-        )
+        ds = _concat_time([by_url[_url(p)] for p in members["path"]])
         ds.attrs = {
             "product": product,
             "frame_id": int(members["frame_id"].iloc[0]),
@@ -394,18 +514,141 @@ def build_virtual_frame(
         else:
             _check_append(out, existing)
             out.vz.to_icechunk(session.store, group=group, append_dim="time")
+        if corrections:
+            corr = _concat_time([corr_by_url[_url(p)] for p in members["path"]])
+            corr.attrs = {**ds.attrs, "description": CORRECTIONS_DESCRIPTION}
+            corr = with_provenance(corr)
+            if existing_corr is None:
+                corr.vz.to_icechunk(session.store, group=corr_group)
+            else:
+                _check_append(corr, existing_corr)
+                corr.vz.to_icechunk(session.store, group=corr_group, append_dim="time")
         meta = _commit_metadata(out)
         meta["input_granules"] = names
         meta["virtual"] = True
         message = (
             f"Reference {len(names)} granules of ministack "
-            f"{pd.Timestamp(ref):%Y-%m-%d}" + (f" in {group}" if group else "")
+            f"{pd.Timestamp(ref):%Y-%m-%d}"
+            + (f" in {group}" if group else "")
+            + (" with corrections" if corrections else "")
         )
         snapshots.append(session.commit(message, metadata=meta))
         granted += names
-        existing = _read(repository.readonly_session(branch=branch), group)
+        after = repository.readonly_session(branch=branch)
+        existing = _read(after, group)
+        existing_corr = _read(after, corr_group) if corrections else None
         logger.info(f"{message} ({snapshots[-1]})")
     return snapshots
+
+
+@bounded_threads
+def add_virtual_corrections(
+    granules: GranulesLike,
+    repo: RepoLike,
+    *,
+    branch: str = "main",
+    group: Optional[str] = None,
+    max_workers: Optional[int] = None,
+    credentials: Optional[AWSCredentials] = None,
+    reference_urls: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Add the correction layers to a group built without them.
+
+    Writes the ``corrections`` group under ``group`` for every granule the
+    group already references, in one commit, on the group's own ``time`` and
+    ``reference_time``. Later :func:`build_virtual_frame` calls on the group
+    then add corrections for new granules by default.
+
+    Parameters
+    ----------
+    granules : str, Path, iterable of paths, or DataFrame
+        Exactly the granules of ``group`` (its ``input_granules``), in any
+        order; local copies with ``reference_urls``, as for
+        :func:`build_virtual_frame`.
+    repo : icechunk.Repository, icechunk.Storage, str or Path
+        Repository holding ``group``.
+    branch, group, max_workers, credentials, reference_urls
+        As for :func:`build_virtual_frame`.
+
+    Returns
+    -------
+    str
+        Snapshot id of the commit.
+
+    Raises
+    ------
+    ValueError
+        If the group is missing or already has corrections, or the granules
+        are not the group's.
+
+    Examples
+    --------
+    >>> dxr.add_virtual_corrections(
+    ...     part, repo, group="production/2025-07"
+    ... )  # doctest: +SKIP
+
+    """
+    df = _products(granules)
+    check_granules(df)
+    (product,) = df["product"].unique()
+    spec = PRODUCTS[product]
+    urls, targets = _targets(df, reference_urls)
+    prefix = _container_prefix(targets)
+    repository = _open_repository(
+        repo, prefix=prefix, credentials=credentials, authorize=reference_urls is None
+    )
+    _check_container(repository, prefix)
+    session = repository.readonly_session(branch=branch)
+    existing = _read(session, group)
+    if existing is None:
+        raise ValueError(f"No frame in group {group or '/'} of branch {branch}")
+    corr_group = _corrections_group(group)
+    if _read(session, corr_group) is not None:
+        raise ValueError(f"{corr_group} exists already")
+    stored = json.loads(existing.attrs["input_granules"])
+    names = [Path(str(p)).name for p in df["path"]]
+    if sorted(names) != sorted(stored):
+        extra, absent = (
+            sorted(set(names) - set(stored)),
+            sorted(set(stored) - set(names)),
+        )
+        raise ValueError(
+            f"The granules are not the group's: {len(extra)} not in it "
+            f"{extra[:2]}, {len(absent)} of it missing {absent[:2]}"
+        )
+    # The group's epochs are in input_granules order; take each granule's
+    # time coordinates from there.
+    position = {name: i for i, name in enumerate(stored)}
+    order = sorted(range(len(names)), key=lambda i: position[names[i]])
+    urls = [urls[i] for i in order]
+    targets = [targets[i] for i in order]
+    like = [
+        existing[["time", "reference_time"]].isel(time=[i]) for i in range(len(stored))
+    ]
+    parts = _open_corrections(
+        urls, targets, like, spec.correction_layers, credentials, max_workers
+    )
+    corr = _concat_time(parts)
+    corr.attrs = {
+        "product": product,
+        "frame_id": int(df["frame_id"].iloc[0]),
+        "product_versions": sorted(set(df["version"])),
+        "input_granules": stored,
+        "virtual": "true",
+        "description": CORRECTIONS_DESCRIPTION,
+    }
+    corr = with_provenance(corr)
+    writable = repository.writable_session(branch)
+    corr.vz.to_icechunk(writable.store, group=corr_group)
+    meta = _commit_metadata(corr)
+    meta["input_granules"] = stored
+    meta["virtual"] = True
+    message = f"Reference the correction layers of {len(stored)} granules" + (
+        f" in {group}" if group else ""
+    )
+    snapshot = writable.commit(message, metadata=meta)
+    logger.info(f"{message} ({snapshot})")
+    return snapshot
 
 
 def open_virtual(
@@ -417,6 +660,7 @@ def open_virtual(
     chunks: Any = "native",
     credentials: Optional[AWSCredentials] = None,
     group: Optional[str] = None,
+    corrections: bool = False,
 ) -> xr.Dataset:
     """Open a virtual frame read-only, with access to its granules.
 
@@ -430,6 +674,10 @@ def open_virtual(
     without dask (``chunks=None``) a chain or a fit loads the whole frame.
     Any other value is passed to :func:`xarray.open_zarr`. ``group`` opens
     one group (for example one production) instead of the root.
+    ``corrections=True`` adds the group's correction layers, relative to
+    each epoch's ``reference_time`` as in the granules
+    (``open_disp(..., corrections=True)``); it raises ``ValueError`` if the
+    group has none.
 
     Examples
     --------
@@ -447,6 +695,29 @@ def open_virtual(
         chunks=None if native else chunks,
         group=group,
     )
+    if corrections:
+        try:
+            # The same snapshot as the group, even if the branch moved since.
+            corr = open_icechunk(
+                repository,
+                snapshot_id=ds.attrs["source_snapshot_id"],
+                chunks=None if native else chunks,
+                group=_corrections_group(group),
+            )
+        except (FileNotFoundError, KeyError, ValueError) as error:
+            raise ValueError(
+                f"No correction layers in group {group or '/'}; "
+                "see add_virtual_corrections"
+            ) from error
+        if corr.sizes["time"] != ds.sizes["time"]:
+            raise ValueError(
+                f"{_corrections_group(group)} has {corr.sizes['time']} epochs, "
+                f"the group {ds.sizes['time']}"
+            )
+        corr = corr.assign_coords(
+            time=ds["time"].values, reference_time=("time", ds["reference_time"].values)
+        )
+        ds = ds.assign({name: corr[name] for name in corr.data_vars})
     if native:
         from ._chunks import rechunk
 
@@ -474,11 +745,13 @@ def validate_virtual(
     branch: str = "main",
     credentials: Optional[AWSCredentials] = None,
     group: Optional[str] = None,
+    corrections: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Check a virtual frame against the granules, read with h5py.
 
     Compares the time axis, ``n_samples`` random pixel series of every layer,
-    and one random epoch in full.
+    and one random epoch in full. ``corrections`` (default: when the group
+    has them) checks the correction layers against ``/corrections`` too.
 
     Returns
     -------
@@ -498,7 +771,19 @@ def validate_virtual(
 
     """
     df = _products(granules)
-    ds = open_virtual(repo, branch=branch, credentials=credentials, group=group)
+    if corrections is None:
+        repository = _open_repository(repo, credentials=credentials)
+        session = repository.readonly_session(branch=branch)
+        corrections = _read(session, _corrections_group(group)) is not None
+    ds = open_virtual(
+        repo,
+        branch=branch,
+        credentials=credentials,
+        group=group,
+        corrections=corrections,
+    )
+    (product,) = df["product"].unique()
+    in_corrections = set(PRODUCTS[product].correction_layers) if corrections else set()
     times = pd.DatetimeIndex(df["secondary_time"]).tz_localize(None).values
     if ds.sizes["time"] != len(df) or not np.array_equal(
         ds["time"].values.astype("datetime64[s]"), times.astype("datetime64[s]")
@@ -537,10 +822,13 @@ def validate_virtual(
     for i, path in enumerate(df["path"]):
         with open_h5(path) as f:
             for name in layers:
-                truth = np.array([f[name][r, c] for r, c in zip(rows, cols)])
+                h5 = f[
+                    f"{CORRECTIONS_GROUP}/{name}" if name in in_corrections else name
+                ]
+                truth = np.array([h5[r, c] for r, c in zip(rows, cols)])
                 if not _same(pixels[name][i], truth):
                     bad.append(f"{name} pixel series at {Path(str(path)).name}")
-                if i == epoch and not _same(full[name], f[name][()]):
+                if i == epoch and not _same(full[name], h5[()]):
                     bad.append(f"{name} full epoch {Path(str(path)).name}")
     if bad:
         raise ValueError("Virtual store differs from the granules: " + "; ".join(bad))

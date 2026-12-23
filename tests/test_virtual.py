@@ -259,3 +259,94 @@ def test_reference_urls_must_cover_every_granule(granules, tmp_path):
             granules, tmp_path / "repo", max_workers=1,
             reference_urls={one.name: one.as_uri()},
         )  # fmt: skip
+
+
+CORRECTIONS = ("ionospheric_delay", "solid_earth_tide", "perpendicular_baseline")
+
+
+def _assert_corrections(back, granules):
+    raw = dxr.open_disp(
+        granules, corrections=True, chunks={"time": -1, "y": -1, "x": -1}
+    )
+    for name in CORRECTIONS:
+        np.testing.assert_array_equal(back[name].values, raw[name].values)
+        assert back[name].dtype == raw[name].dtype
+    np.testing.assert_array_equal(back.time, raw.time)
+    np.testing.assert_array_equal(back.reference_time, raw.reference_time)
+
+
+def test_build_with_corrections(granules, tmp_path):
+    repo = tmp_path / "repo"
+    build_virtual_frame(granules, repo, max_workers=1, corrections=True)
+    back = open_virtual(repo, corrections=True)
+    _assert_corrections(back, granules)
+    # The frame's own layers are unchanged, and opening without corrections
+    # does not add them.
+    assert not set(CORRECTIONS) & set(open_virtual(repo).data_vars)
+    report = validate_virtual(repo, granules, n_samples=3)
+    assert set(CORRECTIONS) <= set(report["layers"])
+
+
+def test_validate_finds_changed_correction(granules, tmp_path):
+    repo = tmp_path / "repo"
+    build_virtual_frame(granules, repo, max_workers=1, corrections=True)
+    path = sorted(granules.glob("*.nc"))[0]
+    with h5py.File(path, "r+") as f:
+        f["corrections/ionospheric_delay"][...] = 9.0
+    # Rewriting moves the compressed chunks: the references no longer decode.
+    with pytest.raises(ValueError, match="differs from the granules"):
+        validate_virtual(repo, granules, n_samples=3)
+    validate_virtual(repo, granules, n_samples=3, corrections=False)
+
+
+def test_corrections_stay_in_step(granules, tmp_path):
+    df = dxr.find_products(granules)
+    first = df.reference_time.min()
+    repo = tmp_path / "repo"
+    build_virtual_frame(
+        df[df.reference_time == first], repo, max_workers=1, corrections=True
+    )
+    later = df[df.reference_time > first]
+    with pytest.raises(ValueError, match="has correction layers"):
+        build_virtual_frame(later, repo, max_workers=1, corrections=False)
+    build_virtual_frame(later, repo, max_workers=1)  # default: as the group
+    _assert_corrections(open_virtual(repo, corrections=True), granules)
+
+
+def test_add_virtual_corrections(granules, tmp_path):
+    df = dxr.find_products(granules)
+    first = df.reference_time.min()
+    repo = tmp_path / "repo"
+    build_virtual_frame(df[df.reference_time == first], repo, max_workers=1)
+    with pytest.raises(ValueError, match="No correction layers"):
+        open_virtual(repo, corrections=True)
+    with pytest.raises(ValueError, match="has no correction layers"):
+        build_virtual_frame(
+            df[df.reference_time > first], repo, max_workers=1, corrections=True
+        )
+    with pytest.raises(ValueError, match="not the group's"):
+        dxr.add_virtual_corrections(df, repo, max_workers=1)
+    # Given in another order: each granule still lands on its own epoch.
+    part = df[df.reference_time == first].iloc[::-1]
+    snapshot = dxr.add_virtual_corrections(part, repo, max_workers=1)
+    with pytest.raises(ValueError, match="exists already"):
+        dxr.add_virtual_corrections(part, repo, max_workers=1)
+    # New ministacks now get corrections by default.
+    build_virtual_frame(df[df.reference_time > first], repo, max_workers=1)
+    _assert_corrections(open_virtual(repo, corrections=True), granules)
+    storage = icechunk.local_filesystem_storage(str(repo))
+    info = next(icechunk.Repository.open(storage).ancestry(snapshot_id=snapshot))
+    assert info.message.startswith("Reference the correction layers")
+
+
+def test_add_corrections_with_reference_urls(granules, tmp_path):
+    df = dxr.find_products(granules)
+    elsewhere = tmp_path / "published"
+    shutil.copytree(granules, elsewhere)
+    urls = {p.name: p.resolve().as_uri() for p in elsewhere.glob("*.nc")}
+    repo = tmp_path / "repo"
+    build_virtual_frame(df, repo, max_workers=1, reference_urls=urls)
+    dxr.add_virtual_corrections(df, repo, max_workers=1, reference_urls=urls)
+    # The references point at the published copies, not the parsed ones.
+    shutil.rmtree(granules)
+    _assert_corrections(open_virtual(repo, corrections=True), elsewhere)

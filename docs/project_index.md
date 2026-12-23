@@ -1,6 +1,6 @@
 # disp-xr project index
 
-**Last indexed:** 2026-11-03 · `main` after #117 (branch `chore/release-0.7.0`) on `origin` = `mgovorcin/disp-xr`
+**Last indexed:** 2026-12-22 · `main` after #118 (branch `feat/virtual-corrections`) on `origin` = `mgovorcin/disp-xr`
 
 How and when this file is rebuilt: see "Project Index (cyclical indexing)" in `CLAUDE.md` at the repository root.
 
@@ -8,8 +8,8 @@ How and when this file is rebuilt: see "Project Index (cyclical indexing)" in `C
 
 | File | Answers | Lines |
 | --- | --- | --- |
-| [specs.md](specs.md) | What to build: requirements F1–F16, S1–S4, C1–C6, storage rules, non-functional rows, open questions | 324 |
-| [todo.md](todo.md) | In what order: tasks T1–T39 (228 subtasks), dependencies, milestones M0–M3 | 622 |
+| [specs.md](specs.md) | What to build: requirements F1–F16, S1–S4, C1–C7, storage rules, non-functional rows, open questions | 336 |
+| [todo.md](todo.md) | In what order: tasks T1–T40 (39 tasks, 235 subtasks), dependencies, milestones M0–M3 | 650 |
 | [code_review.md](code_review.md) | What exists: keep / refactor / drop per module, 7 bugs, the `timeseries_fitting` branch | 161 |
 | [porting.md](porting.md) | What is ported from opera_utils, where it goes, license terms, upstream bugs to fix | 132 |
 | [references.md](references.md) | Outside practices followed and their sources: earth-mover repositories, Zarr docs, xarray ecosystem | 206 |
@@ -68,7 +68,7 @@ since #30 was checked locally and says so in its description.
 | S4 Residual analysis | T32 | Done: `compare` over geepers, normalized residuals and flags, spectra, common mode, diagnostics; OPERA DISP-S1 requirement curves by default (T32.6) |
 | C1 Zarr v3 output | T14.2, T14.2a | Done: `to_zarr` (Zarr v3, sharded, zstd, presets) |
 | C2 Icechunk store (opt-in) | T14.2b | Done: `to_icechunk` / `open_icechunk`, one commit per write, append along time, tags, snapshot id in provenance |
-| C3 Virtual datasets (opt-in) | T5.8, T14.2c | Done for local granules: `build_virtual_frame`, `open_virtual`, `validate_virtual`; S3 path not run against S3; `/corrections` not referenced |
+| C3 Virtual datasets (opt-in) | T5.8, T14.2c | Done: `build_virtual_frame`, `open_virtual`, `validate_virtual`, `add_virtual_corrections`; S3 path used for the published frame catalog; `/corrections` referenced on request |
 | C4 Multiscale pyramids | T27.7, T27.9 | Done: `to_pyramid`, `open_pyramid`, `build_overviews`, `to_geozarr` (bowser) |
 | C5 Map serving example | T37.5 | Done: gallery `web_tiles` (xpublish-tiles, docs environment only) |
 | C6 Batch builds and benchmarks | T37.3b, T37.4 | Region jobs done (`batch.py`); storage benchmark done (local codecs, integer masks, S3: NetCDF, virtual Icechunk, Zarr with fsspec and obstore; `benchmarks/README.md`) |
@@ -100,8 +100,8 @@ since #30 was checked locally and says so in its description.
 | `export/zarr.py`, `export/_overwrite.py` | F12, C1 | `to_zarr`, `open_zarr` (one dask chunk per shard, #93), `to_netcdf` (with `overwrite`), chunk/shard scheme (presets `timeseries`, `maps`, `ministack`), `round_mantissa` | T14.2, T14.2b, T37.3b |
 | `export/icechunk.py` | F12, C2 | `to_icechunk`, `open_icechunk` (one dask chunk per shard by default; `cloud` extra, imported lazily) | T14.2b |
 | `batch.py` | C6 | `init_store`, `plan_jobs`, `RegionJob`, `run_region`, `failed_jobs`, manifest | T37.4 |
-| `virtual.py` | C3 | `build_virtual_frame`, `open_virtual` (chunked as `open_disp`), `validate_virtual` (`cloud` extra) | T14.2c |
-| `frame.py` | C3 | `add_chain_offsets`, `open_frame`: a frame repository of virtual production groups plus native chain offsets (`cloud` extra) | follow-up of T14.2c (no plan task yet) |
+| `virtual.py` | C3 | `build_virtual_frame`, `open_virtual` (chunked as `open_disp`), `validate_virtual`, `add_virtual_corrections` (optional `<group>/corrections` node; `cloud` extra) | T14.2c |
+| `frame.py` | C3 | `add_chain_offsets`, `open_frame`: a frame repository of virtual production groups plus native chain offsets; `corrections=True` chains the correction layers too (`cloud` extra) | follow-up of T14.2c (no plan task yet) |
 | `export/_provenance.py` | NFR Provenance, Metadata | Provenance and CF flag attributes | T14.4 |
 | `export/mintpy.py` (was `mintpy.py`) | F12 | `to_mintpy`: timeseries, quality masks, geometry (h5py only) | T14.3 |
 | `open.py` | F2 | `open_disp`, `open_disp_tree` | T7 (chaining on top) |
@@ -184,6 +184,7 @@ since #30 was checked locally and says so in its description.
 
 | Date | Trigger | Changes |
 | --- | --- | --- |
+| 2026-12-22 | Virtual correction layers | `corrections=` in `build_virtual_frame`, `open_virtual`, `validate_virtual`, `open_frame`; `add_virtual_corrections`; `correct` accepts chained corrections (`corrections_chained`); T14.2c note, `specs.md` C3 rule, `api/cloud.md` |
 | 2026-11-03 | Release `v0.7.0` prepared | CHANGELOG `[0.7.0]` (#112 to #117); DISP-NISAR (T35, T12.5) moves to v0.8 in `todo.md` |
 | 2026-11-03 | geepers 0.4.0 on PyPI | test and docs environments use the release instead of the `75dcf4f` git pin; `disp-xr[gnss]` installs from PyPI; Out of sync item removed |
 | 2026-11-02 | Linearity test provisional | Owner decision: no draft warning, `status` provisional, checked for departures above about 20 mm |
